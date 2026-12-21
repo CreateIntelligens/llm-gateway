@@ -458,7 +458,6 @@ _AUDIO_FORMATS = {
     "audio/mpeg": "mp3",
     "audio/mp3": "mp3",
 }
-_AUDIO_DATA_URL = re.compile(r"data:([^;,]+)(?:;[^;,]+)*;base64,(.+)", re.DOTALL)
 # Extra fields are allowed, so a misspelled or unsupported media field would be
 # dropped silently and the model would answer without having seen the media.
 _UNSUPPORTED_MEDIA_FIELDS = frozenset({"image", "audios", "input_audio", "video", "videos"})
@@ -466,13 +465,14 @@ _UNSUPPORTED_MEDIA_FIELDS = frozenset({"image", "audios", "input_audio", "video"
 
 def _split_audio_data_url(url: str) -> tuple[str, str]:
     """Return (llama.cpp format, base64 data) for a wav or mp3 data URL."""
-    match = _AUDIO_DATA_URL.fullmatch(url)
-    audio_format = _AUDIO_FORMATS.get(match.group(1).strip().lower()) if match else None
-    if match is None or audio_format is None:
+    header, _, data = url.partition(";base64,")
+    mime_type = header.removeprefix("data:").split(";", 1)[0].strip().lower()
+    audio_format = _AUDIO_FORMATS.get(mime_type)
+    if not header.startswith("data:") or audio_format is None or not data:
         raise ValueError(
             "audio must be base64 data URLs of type audio/wav or audio/mpeg"
         )
-    return audio_format, match.group(2)
+    return audio_format, data
 
 
 class SystemOneRequest(PublicModel):

@@ -854,6 +854,9 @@ class GenerativeBackendTests(unittest.TestCase):
         base = {"state": "s", "questions": {"q": {"type": "noul", "instructions": "ok?"}}}
         bad = [
             {"audio": ["UklGRg=="]},
+            {"audio": ["audio/wav;base64,UklGRg=="]},
+            {"audio": ["data:audio/wav;base64,"]},
+            {"audio": ["data:audio/wav,UklGRg=="]},
             {"audio": ["data:audio/ogg;base64,T2dnUw=="]},
             *({name: ["data:x/y;base64,AA=="]} for name in ("image", "audios", "input_audio", "video", "videos")),
         ]
