@@ -21,7 +21,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 
 
@@ -450,6 +450,31 @@ Question = Annotated[
 ]
 
 
+# llama.cpp input_audio only takes these two containers.
+_AUDIO_FORMATS = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+}
+# Extra fields are allowed, so a misspelled or unsupported media field would be
+# dropped silently and the model would answer without having seen the media.
+_UNSUPPORTED_MEDIA_FIELDS = frozenset({"image", "audios", "input_audio", "video", "videos"})
+
+
+def _split_audio_data_url(url: str) -> tuple[str, str]:
+    """Return (llama.cpp format, base64 data) for a wav or mp3 data URL."""
+    header, _, data = url.partition(";base64,")
+    mime_type = header.removeprefix("data:").split(";", 1)[0].strip().lower()
+    audio_format = _AUDIO_FORMATS.get(mime_type)
+    if not header.startswith("data:") or audio_format is None or not data:
+        raise ValueError(
+            "audio must be base64 data URLs of type audio/wav or audio/mpeg"
+        )
+    return audio_format, data
+
+
 class SystemOneRequest(PublicModel):
     # Callers used to send "clef-flash"; any value is accepted and ignored. The
     # response reports the model actually loaded (CLEF_MODEL_TAG).
@@ -473,6 +498,30 @@ class SystemOneRequest(PublicModel):
         default=None,
         description="Optional image data URLs, for example data:image/jpeg;base64,...",
     )
+    audio: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional audio data URLs, wav or mp3, for example data:audio/wav;base64,... "
+            "Needs the generative backend with an audio-capable model."
+        ),
+    )
+
+    @field_validator("audio")
+    @classmethod
+    def _check_audio(cls, value: list[str] | None) -> list[str] | None:
+        for url in value or []:
+            _split_audio_data_url(url)
+        return value
+
+    @model_validator(mode="after")
+    def _reject_unsupported_media(self) -> SystemOneRequest:
+        unsupported = sorted(_UNSUPPORTED_MEDIA_FIELDS & set(self.model_extra or {}))
+        if unsupported:
+            raise ValueError(
+                f"unsupported media field: {', '.join(unsupported)}; use images or audio "
+                "(send video as extracted frames in images)"
+            )
+        return self
 
     model_config = ConfigDict(
         extra="allow",
@@ -631,12 +680,20 @@ def _build_generative_user_content(
     images: list[str] | None,
     state_prefix: str,
     question_prompt: str,
+    audio: list[str] | None = None,
 ) -> str | list[dict[str, Any]]:
     text = state_prefix + question_prompt
-    if not images:
+    if not images and not audio:
         return text
+    audio_parts = []
+    for url in audio or []:
+        audio_format, data = _split_audio_data_url(url)
+        audio_parts.append(
+            {"type": "input_audio", "input_audio": {"data": data, "format": audio_format}}
+        )
     return [
-        *({"type": "image_url", "image_url": {"url": url}} for url in images),
+        *({"type": "image_url", "image_url": {"url": url}} for url in images or []),
+        *audio_parts,
         {"type": "text", "text": text},
     ]
 
@@ -859,7 +916,9 @@ async def _run_generative_inference(
                 False,
                 fwd_labels,
                 fwd_map,
-                _build_generative_user_content(payload.images, state_prefix, fwd_prompt),
+                _build_generative_user_content(
+                    payload.images, state_prefix, fwd_prompt, payload.audio
+                ),
             )
         )
         if (
@@ -876,7 +935,9 @@ async def _run_generative_inference(
                     True,
                     rev_labels,
                     rev_map,
-                    _build_generative_user_content(payload.images, state_prefix, rev_prompt),
+                    _build_generative_user_content(
+                        payload.images, state_prefix, rev_prompt, payload.audio
+                    ),
                 )
             )
 
@@ -1091,7 +1152,14 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
             metrics.inc_probe_request(422)
         else:
             metrics.inc_request("/v1/systemone", 422)
-    details = exc.errors()
+    # Custom validators put the exception object in ctx (not JSON serializable) and
+    # the whole media payload in input; the message already says what is wrong.
+    details = [
+        {k: v for k, v in err.items() if k not in ("ctx", "input")}
+        if err.get("type") == "value_error"
+        else err
+        for err in exc.errors()
+    ]
     try:
         _validate_utf8_payload(details)
     except UnicodeEncodeError:
@@ -1163,8 +1231,8 @@ async def health(request: Request) -> HealthResponse:
     description=(
         "Returns one typed answer for each question ID. Choice questions return "
         "probabilities and a selected option; score questions return a weighted "
-        "score; noul questions return the probability of true. Image input uses "
-        "data URLs. Streaming is not supported.\n\n"
+        "score; noul questions return the probability of true. Image and audio input "
+        "(wav or mp3) use data URLs. Streaming is not supported.\n\n"
         "**Prompt limit:** The complete rendered prompt for `state`, all question "
         "instructions and criteria, and image tokens must fit in one 4096-token "
         "physical batch. Clef evaluates questions jointly and this API does not "
@@ -1241,6 +1309,18 @@ async def systemone(
             )
 
         backend = getattr(request.app.state, "backend", CLEF_BACKEND)
+        if payload.audio and backend != "generative":
+            record_outcome(501, error_type="AudioNotSupported")
+            return JSONResponse(
+                content={
+                    "detail": {
+                        "code": "audio_not_supported",
+                        "message": "The loaded decision model does not accept audio.",
+                    }
+                },
+                status_code=501,
+                background=background_tasks,
+            )
         if backend == "generative":
             max_questions = getattr(
                 request.app.state, "generative_max_questions", CLEF_GENERATIVE_MAX_QUESTIONS

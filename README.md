@@ -71,8 +71,12 @@ Behavioral differences under `generative`:
 - Multi-question requests issue one upstream call per question concurrently
   (bounded by `CLEF_GENERATIVE_MAX_PARALLEL_CALLS=4` per request and
   `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS=8` process-wide, sharing the
-  `images + STATE` prefix for prompt caching), so they are slower than
+  `images + audio + STATE` prefix for prompt caching), so they are slower than
   single-pass decision inference and `usage.input_tokens` sums all calls.
+- `audio` (wav or mp3 data URLs) works only here and needs a model loaded with an
+  audio projector; `decision` mode returns HTTP `501` (`audio_not_supported`).
+  Video is not accepted: send extracted frames in `images`. Unsupported media
+  fields (`video`, `image`, `input_audio`, ...) return `422`.
 - `CLEF_GENERATIVE_MAX_OPTIONS` defaults to `20` (max `26`; `decision` mode
   supports up to `255` choice options) and returns HTTP `400`
   (`too_many_options`). `CLEF_GENERATIVE_MAX_QUESTIONS` defaults to `32` and

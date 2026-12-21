@@ -815,6 +815,77 @@ class GenerativeBackendTests(unittest.TestCase):
             self.assertEqual(content[2]["type"], "text")
             self.assertTrue(content[2]["text"].startswith(expected_state_prefix))
 
+    def test_generative_audio_and_images_are_sent_before_text(self):
+        captured: list[dict] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content.decode("utf-8")))
+            return _chat_logprobs_response([("yes", 0.9), ("no", 0.1)], prompt_tokens=200)
+
+        payload = {
+            "state": "Voice message.",
+            "images": ["data:image/png;base64,iVBORw=="],
+            "audio": ["data:audio/wav;base64,UklGRg==", "data:audio/mpeg;codecs=mp3;base64,SUQz"],
+            "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+        }
+        with patch.dict(os.environ, {"CLEF_BACKEND": "generative"}, clear=False):
+            with patch.object(api, "record_telemetry", new_callable=AsyncMock):
+                with TestClient(api.app) as client:
+                    old_http = api.app.state.http
+                    api.app.state.http = self._mock_client(handler)
+                    try:
+                        resp = client.post("/v1/systemone", json=payload)
+                    finally:
+                        api.app.state.http = old_http
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        content = captured[0]["messages"][1]["content"]
+        self.assertEqual(
+            content[:3],
+            [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw=="}},
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+                {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
+            ],
+        )
+        self.assertEqual(content[3]["type"], "text")
+
+    def test_media_that_would_be_dropped_is_rejected(self):
+        base = {"state": "s", "questions": {"q": {"type": "noul", "instructions": "ok?"}}}
+        bad = [
+            {"audio": ["UklGRg=="]},
+            {"audio": ["audio/wav;base64,UklGRg=="]},
+            {"audio": ["data:audio/wav;base64,"]},
+            {"audio": ["data:audio/wav,UklGRg=="]},
+            {"audio": ["data:audio/ogg;base64,T2dnUw=="]},
+            *({name: ["data:x/y;base64,AA=="]} for name in ("image", "audios", "input_audio", "video", "videos")),
+        ]
+        with TestClient(api.app) as client:
+            post_mock = AsyncMock()
+            with patch.object(api.app.state.http, "post", post_mock):
+                for extra in bad:
+                    with self.subTest(extra=extra):
+                        resp = client.post("/v1/systemone", json={**base, **extra})
+                        self.assertEqual(resp.status_code, 422, resp.text)
+                        self.assertNotIn("base64,AA==", resp.text)
+        post_mock.assert_not_called()
+
+    def test_decision_backend_rejects_audio(self):
+        payload = {
+            "state": "s",
+            "audio": ["data:audio/wav;base64,UklGRg=="],
+            "questions": {"q": {"type": "noul", "instructions": "ok?"}},
+        }
+        with patch.dict(os.environ, {"CLEF_BACKEND": "decision"}, clear=False):
+            with patch.object(api, "record_telemetry", new_callable=AsyncMock):
+                with TestClient(api.app) as client:
+                    post_mock = AsyncMock()
+                    with patch.object(api.app.state.http, "post", post_mock):
+                        resp = client.post("/v1/systemone", json=payload)
+        self.assertEqual(resp.status_code, 501, resp.text)
+        self.assertEqual(resp.json()["detail"]["code"], "audio_not_supported")
+        post_mock.assert_not_called()
+
     def test_generative_order_average_sends_reversed_calls_and_averages_probs(self):
         captured_texts: list[str] = []
 

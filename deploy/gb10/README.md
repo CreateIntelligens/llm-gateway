@@ -29,6 +29,7 @@ gb10 本機：
 
 ## 音檔
 不另開端點：`/v1/chat/completions` 的訊息內容放 `{"type":"input_audio","input_audio":{"data":<base64>,"format":"wav"}}` 即可（模型有載 mmproj）。
+決策端點放在頂層：`"audio": ["data:audio/wav;base64,..."]`（wav 或 mp3），跟 `images` 用法相同，兩者可以同時送。影片不收，請抽成圖片放 `images`。模型聽得懂國語，聽不懂台語。
 音檔審核服務（`~/ollama-gemma4-e4b-api`）的 8054 已不對外，只剩同機 worker 走 compose 內部網路使用。
 
 ## 注意
